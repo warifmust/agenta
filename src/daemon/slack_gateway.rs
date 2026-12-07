@@ -17,6 +17,8 @@ const MAX_RECENT_EVENTS: usize = 256;
 const MAX_THREAD_MESSAGES: usize = 20;
 const MAX_HISTORY_MESSAGES: usize = 8;
 const SLACK_MAX_CHARS: usize = 3500;
+const WS_PING_INTERVAL_SECS: u64 = 30;
+const WS_IDLE_TIMEOUT_SECS: u64 = 90;
 
 pub async fn start_slack_gateway(
     daemon: Arc<DaemonState>,
@@ -166,19 +168,23 @@ async fn run_slack_bot(
 
         let (mut write, mut read) = ws_stream.split();
         let mut clean_disconnect = false;
+        let mut ping_interval =
+            tokio::time::interval(std::time::Duration::from_secs(WS_PING_INTERVAL_SECS));
+        // Consume the immediate first tick so the first Ping fires after 30s.
+        ping_interval.tick().await;
+        let mut last_rx = tokio::time::Instant::now();
+        let idle_timeout = std::time::Duration::from_secs(WS_IDLE_TIMEOUT_SECS);
 
-        while let Some(msg_res) = read.next().await {
-            let msg = match msg_res {
-                Ok(m) => m,
-                Err(e) => {
-                    warn!(
-                        "[{}] Slack WebSocket read error: {}",
-                        label,
-                        redact_slack_tokens(&e.to_string())
-                    );
-                    break;
-                }
-            };
+        while let Some(msg) = next_ws_message_with_keepalive(
+            &mut write,
+            &mut read,
+            &mut ping_interval,
+            &mut last_rx,
+            idle_timeout,
+            &label,
+        )
+        .await
+        {
 
             match msg {
                 WsMessage::Ping(payload) => {
@@ -265,6 +271,80 @@ async fn run_slack_bot(
 
         let delay_secs = if clean_disconnect { 2 } else { 5 };
         tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+    }
+}
+
+/// Wait for the next WebSocket frame while sending periodic client-side `Ping`
+/// frames and detecting silent half-open TCP sockets after `idle_timeout`.
+/// Returns `None` when the connection is dead/ended so the caller reconnects.
+async fn next_ws_message_with_keepalive<W, S>(
+    write: &mut W,
+    read: &mut S,
+    ping_interval: &mut tokio::time::Interval,
+    last_rx: &mut tokio::time::Instant,
+    idle_timeout: std::time::Duration,
+    label: &str,
+) -> Option<WsMessage>
+where
+    W: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+    S: futures_util::Stream<
+            Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin,
+{
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                let idle = last_rx.elapsed();
+                if idle >= idle_timeout {
+                    warn!(
+                        "[{}] Slack WebSocket idle for {}s (no Pong/frames); reconnecting",
+                        label,
+                        idle.as_secs()
+                    );
+                    return None;
+                }
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    write.send(WsMessage::Ping(Vec::new())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => {
+                        warn!(
+                            "[{}] Failed to send Slack WebSocket Ping: {}",
+                            label,
+                            redact_slack_tokens(&e.to_string())
+                        );
+                        return None;
+                    }
+                    Err(_) => {
+                        warn!("[{}] Timed out sending Slack WebSocket Ping; reconnecting", label);
+                        return None;
+                    }
+                }
+            }
+            maybe_msg = read.next() => {
+                match maybe_msg {
+                    Some(Ok(m)) => {
+                        *last_rx = tokio::time::Instant::now();
+                        return Some(m);
+                    }
+                    Some(Err(e)) => {
+                        warn!(
+                            "[{}] Slack WebSocket read error: {}",
+                            label,
+                            redact_slack_tokens(&e.to_string())
+                        );
+                        return None;
+                    }
+                    None => {
+                        info!("[{}] Slack WebSocket stream ended; reconnecting", label);
+                        return None;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1136,5 +1216,102 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0], "a".repeat(20));
         assert_eq!(chunks[1], "b".repeat(20));
+    }
+
+    #[tokio::test]
+    async fn ws_keepalive_stays_alive_with_pongs_and_delivers_messages() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Mock Slack Socket Mode server: answers 3 client Pings with Pong, then sends a Text frame.
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut pongs_sent = 0;
+            while let Some(Ok(msg)) = ws.next().await {
+                if let WsMessage::Ping(payload) = msg {
+                    ws.send(WsMessage::Pong(payload)).await.unwrap();
+                    pongs_sent += 1;
+                    if pongs_sent == 3 {
+                        ws.send(WsMessage::Text(r#"{"type":"hello"}"#.into()))
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{}", addr))
+            .await
+            .unwrap();
+        let (mut write, mut read) = ws_stream.split();
+        let mut ping_interval = tokio::time::interval(std::time::Duration::from_millis(50));
+        ping_interval.tick().await;
+        let mut last_rx = tokio::time::Instant::now();
+        // Idle timeout (140ms) is shorter than 3 pings (150ms+), proving Pong resets last_rx.
+        let idle_timeout = std::time::Duration::from_millis(140);
+
+        let mut received_text = None;
+        while let Some(msg) = next_ws_message_with_keepalive(
+            &mut write,
+            &mut read,
+            &mut ping_interval,
+            &mut last_rx,
+            idle_timeout,
+            "test-bot",
+        )
+        .await
+        {
+            if let WsMessage::Text(t) = msg {
+                received_text = Some(t);
+                break;
+            }
+        }
+
+        assert_eq!(received_text.as_deref(), Some(r#"{"type":"hello"}"#));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_keepalive_detects_silent_zombie_socket_and_disconnects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Mock zombie server: accepts WebSocket then holds socket open silently (no Pong, no Close).
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let _server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{}", addr))
+            .await
+            .unwrap();
+        let (mut write, mut read) = ws_stream.split();
+        let mut ping_interval = tokio::time::interval(std::time::Duration::from_millis(50));
+        ping_interval.tick().await;
+        let mut last_rx = tokio::time::Instant::now();
+        let idle_timeout = std::time::Duration::from_millis(120);
+
+        let start = tokio::time::Instant::now();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            next_ws_message_with_keepalive(
+                &mut write,
+                &mut read,
+                &mut ping_interval,
+                &mut last_rx,
+                idle_timeout,
+                "test-bot",
+            ),
+        )
+        .await
+        .expect("keepalive must not hang on zombie socket");
+
+        assert!(res.is_none(), "zombie socket must return None to trigger reconnect");
+        assert!(start.elapsed() >= std::time::Duration::from_millis(120));
+        let _ = done_tx.send(());
     }
 }
